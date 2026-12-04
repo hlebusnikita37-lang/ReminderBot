@@ -819,8 +819,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if text == "📋 Мои задачи":
-        await update.message.reply_text(
-            *make_list(user_id)
+        text, keyboard = make_list(user_id)
+
+await update.message.reply_text(
+    text,
+    reply_markup=keyboard
+)
         )
         return
 
