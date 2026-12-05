@@ -204,7 +204,23 @@ def init_db():
                 day INTEGER NOT NULL
             )
         """)
+        # Исправление старой таблицы birthdays
+        birthday_columns = {
+            row["name"]
+            for row in conn.execute(
+                "PRAGMA table_info(birthdays)"
+            ).fetchall()
+        }
 
+        if "month" not in birthday_columns:
+            conn.execute(
+                "ALTER TABLE birthdays ADD COLUMN month INTEGER"
+            )
+
+        if "day" not in birthday_columns:
+            conn.execute(
+                "ALTER TABLE birthdays ADD COLUMN day INTEGER"
+            )
         # Защита от повторной отправки поздравлений.
         # Уведомления каждого года хранятся отдельно.
 
