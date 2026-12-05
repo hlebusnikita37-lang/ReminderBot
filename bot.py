@@ -1,14 +1,12 @@
+
 import os
-import re
+import json
 import sqlite3
 import logging
 import calendar
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from datetime import (
-    datetime, timedelta, timezone, time, date
-)
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
 
@@ -18,7 +16,6 @@ from telegram import (
     InlineKeyboardMarkup,
     InlineKeyboardButton,
 )
-
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -28,10 +25,9 @@ from telegram.ext import (
     filters,
 )
 
-
-# =====================================================
+# =========================================================
 # 1. НАСТРОЙКИ
-# =====================================================
+# =========================================================
 
 load_dotenv()
 
@@ -42,20 +38,7 @@ TOKEN = (
     or os.getenv("TOKEN")
 )
 
-DB_PATH = Path(os.getenv("DB_PATH", "reminders.db"))
-
-DEFAULT_TIMEZONE = os.getenv(
-    "TIMEZONE",
-    "Europe/Moscow"
-)
-
-UTC = timezone.utc
-
-DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-
-if not TOKEN:
-    raise RuntimeError("Не найден токен BOT_TOKEN")
-
+DB_PATH = os.getenv("DB_PATH", "reminders.db")
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -64,422 +47,288 @@ logging.basicConfig(
 
 logger = logging.getLogger(__name__)
 
-user_states = {}
+BACK = "⬅️ Назад"
 
+MAIN_MENU = ReplyKeyboardMarkup(
+    [
+        ["➕ Добавить задачу", "📋 Мои задачи"],
+        ["🎂 Дни рождения", "📅 План дня"],
+        ["📊 Статистика", "🌍 Часовой пояс"],
+        ["❓ Помощь"],
+    ],
+    resize_keyboard=True,
+)
 
-# =====================================================
-# 2. ЧАСОВЫЕ ПОЯСА
-# =====================================================
+# =========================================================
+# 2. БАЗА ДАННЫХ
+# =========================================================
 
-def get_timezone(name):
-    name = name.strip()
-
-    if name.upper() == "UTC":
-        return UTC
-
-    match = re.fullmatch(
-        r"UTC([+-])(\d{1,2})(?::?(\d{2}))?",
-        name,
-        re.IGNORECASE
-    )
-
-    if match:
-        sign = 1 if match.group(1) == "+" else -1
-        hours = int(match.group(2))
-        minutes = int(match.group(3) or 0)
-
-        if hours > 14 or minutes > 59:
-            raise ValueError("Неверный UTC")
-
-        if hours == 14 and minutes:
-            raise ValueError("Неверный UTC")
-
-        return timezone(
-            timedelta(
-                minutes=sign * (hours * 60 + minutes)
-            )
-        )
-
-    try:
-        return ZoneInfo(name)
-    except (ZoneInfoNotFoundError, ValueError):
-        raise ValueError("Неизвестный часовой пояс")
-
-
-def get_user_timezone(user_id):
-    with get_db() as conn:
-        row = conn.execute(
-            "SELECT timezone FROM users WHERE user_id = ?",
-            (user_id,)
-        ).fetchone()
-
-    if row:
-        try:
-            return get_timezone(row["timezone"])
-        except ValueError:
-            pass
-
-    return get_timezone(DEFAULT_TIMEZONE)
-
-
-def get_timezone_name(user_id):
-    with get_db() as conn:
-        row = conn.execute(
-            "SELECT timezone FROM users WHERE user_id = ?",
-            (user_id,)
-        ).fetchone()
-
-    return row["timezone"] if row else DEFAULT_TIMEZONE
-
-
-def local_now(user_id):
-    return datetime.now(get_user_timezone(user_id))
-
-
-def to_utc(dt):
-    return dt.astimezone(UTC)
-
-
-def from_utc(value, user_id):
-    dt = datetime.fromisoformat(value)
-
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-
-    return dt.astimezone(get_user_timezone(user_id))
-
-
-# =====================================================
-# 3. БАЗА ДАННЫХ
-# =====================================================
-
-def get_db():
+def db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
 
 
 def init_db():
-    with get_db() as conn:
+    conn = db()
+    cur = conn.cursor()
 
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY,
-                chat_id INTEGER NOT NULL,
-                timezone TEXT NOT NULL
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            chat_id INTEGER NOT NULL,
+            utc_offset REAL DEFAULT 5
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS reminders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            chat_id INTEGER NOT NULL,
+            text TEXT NOT NULL,
+            remind_at TEXT NOT NULL,
+            sent INTEGER DEFAULT 0,
+            completed INTEGER DEFAULT 0,
+            repeat_type TEXT DEFAULT 'none',
+            priority TEXT DEFAULT 'medium',
+            remind_before_minutes INTEGER DEFAULT 0,
+            repeat_minutes INTEGER DEFAULT 0
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS birthdays (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            chat_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            month INTEGER NOT NULL,
+            day INTEGER NOT NULL,
+            year INTEGER DEFAULT 0,
+            last_sent_year INTEGER DEFAULT 0
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS day_plans (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            chat_id INTEGER NOT NULL,
+            plan_date TEXT NOT NULL,
+            plan_text TEXT NOT NULL,
+            remind_at TEXT NOT NULL,
+            sent INTEGER DEFAULT 0
+        )
+    """)
+
+    # Миграция старой базы
+    columns = {
+        row["name"]
+        for row in cur.execute(
+            "PRAGMA table_info(reminders)"
+        ).fetchall()
+    }
+
+    migrations = {
+        "completed": "INTEGER DEFAULT 0",
+        "repeat_type": "TEXT DEFAULT 'none'",
+        "priority": "TEXT DEFAULT 'medium'",
+        "remind_before_minutes": "INTEGER DEFAULT 0",
+        "repeat_minutes": "INTEGER DEFAULT 0",
+    }
+
+    for name, definition in migrations.items():
+        if name not in columns:
+            cur.execute(
+                f"ALTER TABLE reminders ADD COLUMN {name} {definition}"
             )
-        """)
 
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS reminders (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                chat_id INTEGER NOT NULL,
-                text TEXT NOT NULL,
-                remind_at TEXT NOT NULL,
-                sent INTEGER DEFAULT 0,
-                completed INTEGER DEFAULT 0,
-                repeat_type TEXT DEFAULT 'none',
-                priority TEXT DEFAULT 'medium',
-                remind_before_minutes INTEGER DEFAULT 0
-            )
-        """)
-
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS birthdays (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                chat_id INTEGER NOT NULL,
-                name TEXT NOT NULL,
-                month INTEGER NOT NULL,
-                day INTEGER NOT NULL
-            )
-        """)
-
-        # Миграция старой базы без удаления данных.
-
-        columns = {
-            row["name"]
-            for row in conn.execute(
-                "PRAGMA table_info(reminders)"
-            ).fetchall()
-        }
-
-        additions = {
-            "completed": "INTEGER DEFAULT 0",
-            "repeat_type": "TEXT DEFAULT 'none'",
-            "priority": "TEXT DEFAULT 'medium'",
-            "remind_before_minutes": "INTEGER DEFAULT 0",
-        }
-
-        for name, definition in additions.items():
-            if name not in columns:
-                conn.execute(
-                    f"ALTER TABLE reminders ADD COLUMN {name} {definition}"
-                )
-
-        # Перенос старых пользователей в новую таблицу настроек.
-        old_users = conn.execute("""
-            SELECT DISTINCT user_id, chat_id
-            FROM reminders
-        """).fetchall()
-
-        for user in old_users:
-            conn.execute("""
-                INSERT OR IGNORE INTO users
-                (user_id, chat_id, timezone)
-                VALUES (?, ?, ?)
-            """, (
-                user["user_id"],
-                user["chat_id"],
-                DEFAULT_TIMEZONE
-            ))
-
-        # Перевод старых дат в UTC.
-        rows = conn.execute("""
-            SELECT id, remind_at
-            FROM reminders
-        """).fetchall()
-
-        for row in rows:
-            try:
-                old_dt = datetime.fromisoformat(row["remind_at"])
-
-                if old_dt.tzinfo is None:
-                    old_dt = old_dt.replace(
-                        tzinfo=get_timezone(DEFAULT_TIMEZONE)
-                    )
-
-                utc_dt = old_dt.astimezone(UTC)
-
-                conn.execute("""
-                    UPDATE reminders
-                    SET remind_at = ?
-                    WHERE id = ?
-                """, (
-                    utc_dt.isoformat(),
-                    row["id"]
-                ))
-
-            except Exception:
-                logger.exception(
-                    "Не удалось преобразовать дату задачи %s",
-                    row["id"]
-                )
+    conn.commit()
+    conn.close()
 
 
-def register_user(user_id, chat_id):
-    with get_db() as conn:
-        conn.execute("""
-            INSERT OR IGNORE INTO users
-            (user_id, chat_id, timezone)
-            VALUES (?, ?, ?)
-        """, (
-            user_id,
-            chat_id,
-            DEFAULT_TIMEZONE
-        ))
+# =========================================================
+# 3. ЧАСОВЫЕ ПОЯСА
+# =========================================================
 
-        conn.execute("""
-            UPDATE users
-            SET chat_id = ?
-            WHERE user_id = ?
-        """, (chat_id, user_id))
+def get_offset(user_id):
+    conn = db()
+
+    row = conn.execute(
+        "SELECT utc_offset FROM users WHERE user_id = ?",
+        (user_id,),
+    ).fetchone()
+
+    conn.close()
+
+    return float(row["utc_offset"]) if row else 5.0
 
 
-# =====================================================
-# 4. КЛАВИАТУРЫ
-# =====================================================
+def set_offset(user_id, chat_id, offset):
+    conn = db()
 
-MAIN_MENU = ReplyKeyboardMarkup(
-    [
-        ["➕ Добавить задачу", "📋 Мои задачи"],
-        ["🎂 Дни рождения", "📊 Статистика"],
-        ["☀️ Дайджест", "⚙️ Настройки"],
-        ["❌ Отмена"],
-    ],
-    resize_keyboard=True
-)
+    conn.execute("""
+        INSERT INTO users (user_id, chat_id, utc_offset)
+        VALUES (?, ?, ?)
+        ON CONFLICT(user_id)
+        DO UPDATE SET
+            utc_offset = excluded.utc_offset,
+            chat_id = excluded.chat_id
+    """, (user_id, chat_id, offset))
+
+    conn.commit()
+    conn.close()
 
 
-def back_keyboard():
-    return ReplyKeyboardMarkup(
-        [["⬅️ Назад"]],
-        resize_keyboard=True
+def local_now(user_id):
+    return datetime.now(timezone.utc) + timedelta(
+        hours=get_offset(user_id)
     )
 
 
-def repeat_keyboard():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton(
-            "Без повтора", callback_data="repeat:none"
-        )],
-        [InlineKeyboardButton(
-            "Каждый день", callback_data="repeat:daily"
-        )],
-        [InlineKeyboardButton(
-            "Каждую неделю", callback_data="repeat:weekly"
-        )],
-        [InlineKeyboardButton(
-            "Каждый месяц", callback_data="repeat:monthly"
-        )],
-    ])
+def local_to_utc(user_id, dt):
+    return (
+        dt - timedelta(hours=get_offset(user_id))
+    ).replace(tzinfo=timezone.utc)
 
 
-def priority_keyboard():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton(
-            "🟢 Низкий", callback_data="priority:low"
-        )],
-        [InlineKeyboardButton(
-            "🟡 Средний", callback_data="priority:medium"
-        )],
-        [InlineKeyboardButton(
-            "🔴 Высокий", callback_data="priority:high"
-        )],
-    ])
+def utc_to_local(user_id, dt):
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+
+    return (
+        dt.astimezone(timezone.utc)
+        + timedelta(hours=get_offset(user_id))
+    ).replace(tzinfo=None)
 
 
-def advance_keyboard():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton(
-            "Без предупреждения", callback_data="advance:0"
-        )],
-        [
-            InlineKeyboardButton(
-                "5 минут", callback_data="advance:5"
-            ),
-            InlineKeyboardButton(
-                "10 минут", callback_data="advance:10"
-            ),
-        ],
-        [InlineKeyboardButton(
-            "30 минут", callback_data="advance:30"
-        )],
-    ])
+def parse_date(value):
+    return datetime.fromisoformat(value)
 
 
-def reminder_keyboard(reminder_id):
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton(
-                "✅ Выполнено",
-                callback_data=f"done:{reminder_id}"
-            ),
-            InlineKeyboardButton(
-                "🗑 Удалить",
-                callback_data=f"delete:{reminder_id}"
-            )
-        ]
-    ])
+# =========================================================
+# 4. РАБОТА С ЗАДАЧАМИ
+# =========================================================
 
-
-def settings_keyboard():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton(
-            "🌍 Изменить часовой пояс",
-            callback_data="timezone:change"
-        )],
-        [InlineKeyboardButton(
-            "⬅️ Главное меню",
-            callback_data="home"
-        )]
-    ])
-
-
-# =====================================================
-# 5. ЗАДАЧИ
-# =====================================================
-
-def add_reminder(
+def add_task(
     user_id,
     chat_id,
     text,
     remind_at,
     repeat_type,
     priority,
-    advance
+    advance,
+    repeat_minutes=0,
 ):
-    with get_db() as conn:
-        cursor = conn.execute("""
-            INSERT INTO reminders (
-                user_id, chat_id, text, remind_at,
-                sent, completed, repeat_type,
-                priority, remind_before_minutes
-            )
-            VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?)
-        """, (
+    conn = db()
+
+    cur = conn.execute("""
+        INSERT INTO reminders (
             user_id,
             chat_id,
             text,
-            to_utc(remind_at).isoformat(),
+            remind_at,
+            sent,
+            completed,
             repeat_type,
             priority,
-            advance
-        ))
+            remind_before_minutes,
+            repeat_minutes
+        )
+        VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?, ?)
+    """, (
+        user_id,
+        chat_id,
+        text,
+        remind_at.isoformat(),
+        repeat_type,
+        priority,
+        advance,
+        repeat_minutes,
+    ))
 
-        return cursor.lastrowid
+    task_id = cur.lastrowid
 
+    conn.commit()
+    conn.close()
 
-def get_reminder(reminder_id):
-    with get_db() as conn:
-        return conn.execute("""
-            SELECT *
-            FROM reminders
-            WHERE id = ?
-        """, (reminder_id,)).fetchone()
-
-
-def get_user_reminders(user_id):
-    with get_db() as conn:
-        return conn.execute("""
-            SELECT *
-            FROM reminders
-            WHERE user_id = ?
-              AND completed = 0
-            ORDER BY remind_at
-        """, (user_id,)).fetchall()
+    return task_id
 
 
-def delete_reminder(reminder_id, user_id):
-    with get_db() as conn:
-        cursor = conn.execute("""
-            DELETE FROM reminders
-            WHERE id = ? AND user_id = ?
-        """, (reminder_id, user_id))
+def get_task(task_id):
+    conn = db()
 
-        return cursor.rowcount > 0
+    result = conn.execute(
+        "SELECT * FROM reminders WHERE id = ?",
+        (task_id,),
+    ).fetchone()
 
+    conn.close()
 
-def complete_reminder(reminder_id, user_id):
-    with get_db() as conn:
-        reminder = conn.execute("""
-            SELECT *
-            FROM reminders
-            WHERE id = ?
-              AND user_id = ?
-              AND completed = 0
-        """, (reminder_id, user_id)).fetchone()
-
-        if not reminder:
-            return None
-
-        conn.execute("""
-            UPDATE reminders
-            SET completed = 1
-            WHERE id = ?
-        """, (reminder_id,))
-
-        return reminder
+    return result
 
 
-# =====================================================
-# 6. ПОВТОРЯЮЩИЕСЯ ЗАДАЧИ
-# =====================================================
+def get_tasks(user_id):
+    conn = db()
+
+    result = conn.execute("""
+        SELECT * FROM reminders
+        WHERE user_id = ? AND completed = 0
+        ORDER BY remind_at
+    """, (user_id,)).fetchall()
+
+    conn.close()
+
+    return result
+
+
+def delete_task(task_id, user_id):
+    conn = db()
+
+    cur = conn.execute("""
+        DELETE FROM reminders
+        WHERE id = ? AND user_id = ?
+    """, (task_id, user_id))
+
+    deleted = cur.rowcount > 0
+
+    conn.commit()
+    conn.close()
+
+    return deleted
+
+
+def finish_task(task_id, user_id):
+    conn = db()
+
+    task = conn.execute("""
+        SELECT * FROM reminders
+        WHERE id = ? AND user_id = ? AND completed = 0
+    """, (task_id, user_id)).fetchone()
+
+    if not task:
+        conn.close()
+        return None
+
+    conn.execute(
+        "UPDATE reminders SET completed = 1 WHERE id = ?",
+        (task_id,),
+    )
+
+    conn.commit()
+    conn.close()
+
+    return task
+
+
+# =========================================================
+# 5. ПОВТОРЯЮЩИЕСЯ ЗАДАЧИ
+# =========================================================
 
 def add_month(dt):
-    month = dt.month + 1
     year = dt.year
+    month = dt.month + 1
 
     if month > 12:
         month = 1
@@ -487,433 +336,1181 @@ def add_month(dt):
 
     day = min(
         dt.day,
-        calendar.monthrange(year, month)[1]
+        calendar.monthrange(year, month)[1],
     )
 
     return dt.replace(
         year=year,
         month=month,
-        day=day
+        day=day,
     )
 
 
-def calculate_next_date(old_date, repeat_type, user_id):
-    tz = get_user_timezone(user_id)
-    old_date = old_date.astimezone(tz)
+def next_repeat(task):
+    user_id = task["user_id"]
+
+    old = utc_to_local(
+        user_id,
+        parse_date(task["remind_at"]),
+    )
+
+    repeat_type = task["repeat_type"]
 
     if repeat_type == "daily":
-        next_date = old_date + timedelta(days=1)
+        new = old + timedelta(days=1)
 
     elif repeat_type == "weekly":
-        next_date = old_date + timedelta(weeks=1)
+        new = old + timedelta(weeks=1)
 
     elif repeat_type == "monthly":
-        next_date = add_month(old_date)
+        new = add_month(old)
+
+    elif repeat_type == "custom":
+        minutes = task["repeat_minutes"]
+
+        if not minutes:
+            return None
+
+        new = old + timedelta(minutes=minutes)
 
     else:
         return None
 
-    now = datetime.now(tz)
+    now = local_now(user_id)
 
-    for _ in range(2400):
-        if next_date > now:
-            return next_date
+    attempts = 0
 
+    while new <= now and attempts < 5000:
         if repeat_type == "daily":
-            next_date += timedelta(days=1)
+            new += timedelta(days=1)
 
         elif repeat_type == "weekly":
-            next_date += timedelta(weeks=1)
+            new += timedelta(weeks=1)
 
-        else:
-            next_date = add_month(next_date)
+        elif repeat_type == "monthly":
+            new = add_month(new)
 
-    return next_date
+        elif repeat_type == "custom":
+            new += timedelta(
+                minutes=task["repeat_minutes"]
+            )
 
+        attempts += 1
 
-# =====================================================
-# 7. ПЛАНИРОВЩИК
-# =====================================================
-
-def remove_jobs(application, reminder_id):
-    for suffix in ("main", "early"):
-        name = f"reminder_{suffix}_{reminder_id}"
-
-        for job in application.job_queue.get_jobs_by_name(name):
-            job.schedule_removal()
+    return new
 
 
-def schedule_reminder(application, reminder_id):
-    reminder = get_reminder(reminder_id)
+# =========================================================
+# 6. ДНИ РОЖДЕНИЯ
+# =========================================================
 
-    if not reminder:
+def add_birthday(
+    user_id,
+    chat_id,
+    name,
+    month,
+    day,
+    year=0,
+):
+    conn = db()
+
+    cur = conn.execute("""
+        INSERT INTO birthdays (
+            user_id,
+            chat_id,
+            name,
+            month,
+            day,
+            year
+        )
+        VALUES (?, ?, ?, ?, ?, ?)
+    """, (
+        user_id,
+        chat_id,
+        name,
+        month,
+        day,
+        year,
+    ))
+
+    birthday_id = cur.lastrowid
+
+    conn.commit()
+    conn.close()
+
+    return birthday_id
+
+
+def get_birthdays(user_id):
+    conn = db()
+
+    result = conn.execute("""
+        SELECT * FROM birthdays
+        WHERE user_id = ?
+        ORDER BY month, day
+    """, (user_id,)).fetchall()
+
+    conn.close()
+
+    return result
+
+
+def delete_birthday(birthday_id, user_id):
+    conn = db()
+
+    cur = conn.execute("""
+        DELETE FROM birthdays
+        WHERE id = ? AND user_id = ?
+    """, (birthday_id, user_id))
+
+    deleted = cur.rowcount > 0
+
+    conn.commit()
+    conn.close()
+
+    return deleted
+
+
+# =========================================================
+# 7. ПЛАН ДНЯ
+# =========================================================
+
+def save_plan(user_id, chat_id, plan_date, plan_text, remind_at):
+    conn = db()
+
+    cur = conn.execute("""
+        INSERT INTO day_plans (
+            user_id,
+            chat_id,
+            plan_date,
+            plan_text,
+            remind_at,
+            sent
+        )
+        VALUES (?, ?, ?, ?, ?, 0)
+    """, (
+        user_id,
+        chat_id,
+        plan_date,
+        plan_text,
+        remind_at.isoformat(),
+    ))
+
+    plan_id = cur.lastrowid
+
+    conn.commit()
+    conn.close()
+
+    return plan_id
+
+
+def get_plans(user_id):
+    conn = db()
+
+    result = conn.execute("""
+        SELECT * FROM day_plans
+        WHERE user_id = ?
+        ORDER BY plan_date
+    """, (user_id,)).fetchall()
+
+    conn.close()
+
+    return result
+
+
+def delete_plan(plan_id, user_id):
+    conn = db()
+
+    cur = conn.execute("""
+        DELETE FROM day_plans
+        WHERE id = ? AND user_id = ?
+    """, (plan_id, user_id))
+
+    deleted = cur.rowcount > 0
+
+    conn.commit()
+    conn.close()
+
+    return deleted
+
+
+# =========================================================
+# 8. КЛАВИАТУРЫ
+# =========================================================
+
+def back_keyboard():
+    return ReplyKeyboardMarkup(
+        [[BACK]],
+        resize_keyboard=True,
+    )
+
+
+def inline_back():
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                "⬅️ Назад",
+                callback_data="home",
+            )
+        ]
+    ])
+
+
+def repeat_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            "Без повтора",
+            callback_data="repeat:none",
+        )],
+        [InlineKeyboardButton(
+            "Каждый день",
+            callback_data="repeat:daily",
+        )],
+        [InlineKeyboardButton(
+            "Каждую неделю",
+            callback_data="repeat:weekly",
+        )],
+        [InlineKeyboardButton(
+            "Каждый месяц",
+            callback_data="repeat:monthly",
+        )],
+        [InlineKeyboardButton(
+            "⚙️ Свой вариант",
+            callback_data="repeat:custom",
+        )],
+    ])
+
+
+def priority_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            "🟢 Низкий",
+            callback_data="priority:low",
+        )],
+        [InlineKeyboardButton(
+            "🟡 Средний",
+            callback_data="priority:medium",
+        )],
+        [InlineKeyboardButton(
+            "🔴 Высокий",
+            callback_data="priority:high",
+        )],
+    ])
+
+
+def advance_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            "Без предупреждения",
+            callback_data="advance:0",
+        )],
+        [
+            InlineKeyboardButton(
+                "За 5 минут",
+                callback_data="advance:5",
+            ),
+            InlineKeyboardButton(
+                "За 10 минут",
+                callback_data="advance:10",
+            ),
+        ],
+        [InlineKeyboardButton(
+            "За 30 минут",
+            callback_data="advance:30",
+        )],
+    ])
+
+
+def task_keyboard(task_id):
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                "✅ Выполнено",
+                callback_data=f"done:{task_id}",
+            ),
+            InlineKeyboardButton(
+                "🗑 Удалить",
+                callback_data=f"delete:{task_id}",
+            ),
+        ]
+    ])
+
+
+# =========================================================
+# 9. ПЛАНИРОВЩИК
+# =========================================================
+
+def remove_jobs(application, prefix, item_id):
+    queue = application.job_queue
+
+    if queue is None:
         return
 
-    if reminder["completed"] or reminder["sent"]:
-        return
+    for job in queue.get_jobs_by_name(
+        f"{prefix}_{item_id}"
+    ):
+        job.schedule_removal()
 
+
+def schedule_at(application, callback, item_id, dt, name):
     queue = application.job_queue
 
     if queue is None:
         logger.error("JobQueue недоступен")
         return
 
-    remove_jobs(application, reminder_id)
+    run_at = dt
 
-    remind_at = datetime.fromisoformat(
-        reminder["remind_at"]
-    ).astimezone(UTC)
+    if run_at.tzinfo is None:
+        run_at = run_at.replace(tzinfo=timezone.utc)
 
-    now = datetime.now(UTC)
-
-    delay = max(
+    seconds = max(
         0,
-        (remind_at - now).total_seconds()
+        (run_at - datetime.now(timezone.utc)).total_seconds(),
     )
 
     queue.run_once(
-        send_reminder,
-        when=delay,
-        data=reminder_id,
-        name=f"reminder_main_{reminder_id}"
+        callback,
+        when=seconds,
+        data=item_id,
+        name=f"{name}_{item_id}",
     )
 
-    advance = reminder["remind_before_minutes"]
 
-    if advance > 0:
+def schedule_task(application, task_id):
+    task = get_task(task_id)
+
+    if not task:
+        return
+
+    if task["completed"] or task["sent"]:
+        return
+
+    remove_jobs(application, "task_main", task_id)
+    remove_jobs(application, "task_early", task_id)
+
+    remind_at = local_to_utc(
+        task["user_id"],
+        parse_date(task["remind_at"]),
+    )
+
+    schedule_at(
+        application,
+        send_task,
+        task_id,
+        remind_at,
+        "task_main",
+    )
+
+    advance = task["remind_before_minutes"]
+
+    if advance:
         early_at = remind_at - timedelta(minutes=advance)
 
-        if early_at > now:
-            queue.run_once(
-                send_early_reminder,
-                when=(early_at - now).total_seconds(),
-                data=reminder_id,
-                name=f"reminder_early_{reminder_id}"
+        if early_at > datetime.now(timezone.utc):
+            schedule_at(
+                application,
+                send_early,
+                task_id,
+                early_at,
+                "task_early",
             )
 
 
-async def send_early_reminder(context):
-    reminder_id = context.job.data
-    reminder = get_reminder(reminder_id)
+async def send_early(context):
+    task_id = context.job.data
+    task = get_task(task_id)
 
-    if not reminder or reminder["completed"] or reminder["sent"]:
+    if not task or task["completed"] or task["sent"]:
         return
 
     try:
         await context.bot.send_message(
-            chat_id=reminder["chat_id"],
+            chat_id=task["chat_id"],
             text=(
-                "⏰ СКОРО НАПОМИНАНИЕ!\n\n"
-                f"Через {reminder['remind_before_minutes']} минут:\n"
-                f"📝 {reminder['text']}"
-            )
+                "⏰ Скоро напоминание!\n\n"
+                f"Через {task['remind_before_minutes']} минут:\n"
+                f"📝 {task['text']}"
+            ),
         )
 
     except Exception:
         logger.exception("Ошибка предварительного уведомления")
 
 
-async def send_reminder(context):
-    reminder_id = context.job.data
-    reminder = get_reminder(reminder_id)
+async def send_task(context):
+    task_id = context.job.data
+    task = get_task(task_id)
 
-    if not reminder or reminder["completed"] or reminder["sent"]:
+    if not task or task["completed"] or task["sent"]:
         return
 
     priorities = {
         "low": "🟢 Низкий",
         "medium": "🟡 Средний",
-        "high": "🔴 Высокий"
+        "high": "🔴 Высокий",
     }
 
     try:
         await context.bot.send_message(
-            chat_id=reminder["chat_id"],
+            chat_id=task["chat_id"],
             text=(
                 "🔔 НАПОМИНАНИЕ!\n\n"
-                f"📝 {reminder['text']}\n"
-                f"⭐ Приоритет: "
-                f"{priorities.get(reminder['priority'], 'Средний')}"
+                f"📝 {task['text']}\n"
+                f"⭐ Приоритет: {priorities.get(task['priority'], 'Средний')}"
             ),
-            reply_markup=reminder_keyboard(reminder_id)
+            reply_markup=task_keyboard(task_id),
         )
 
-        with get_db() as conn:
-            conn.execute("""
-                UPDATE reminders
-                SET sent = 1
-                WHERE id = ?
-            """, (reminder_id,))
+        conn = db()
+
+        conn.execute(
+            "UPDATE reminders SET sent = 1 WHERE id = ?",
+            (task_id,),
+        )
+
+        conn.commit()
+        conn.close()
 
     except Exception:
-        logger.exception("Ошибка отправки напоминания")
+        logger.exception("Ошибка отправки задачи")
 
 
-async def restore_reminders(application):
-    with get_db() as conn:
-        reminders = conn.execute("""
-            SELECT id
-            FROM reminders
-            WHERE sent = 0 AND completed = 0
-        """).fetchall()
+def schedule_plan(application, plan_id):
+    conn = db()
 
-    for reminder in reminders:
-        schedule_reminder(
-            application,
-            reminder["id"]
-        )
+    plan = conn.execute(
+        "SELECT * FROM day_plans WHERE id = ?",
+        (plan_id,),
+    ).fetchone()
 
-    logger.info(
-        "Восстановлено задач: %s",
-        len(reminders)
+    conn.close()
+
+    if not plan or plan["sent"]:
+        return
+
+    dt = local_to_utc(
+        plan["user_id"],
+        parse_date(plan["remind_at"]),
+    )
+
+    schedule_at(
+        application,
+        send_plan,
+        plan_id,
+        dt,
+        "plan",
     )
 
 
-# =====================================================
-# 8. СПИСОК ЗАДАЧ
-# =====================================================
+async def send_plan(context):
+    plan_id = context.job.data
+
+    conn = db()
+
+    plan = conn.execute(
+        "SELECT * FROM day_plans WHERE id = ?",
+        (plan_id,),
+    ).fetchone()
+
+    conn.close()
+
+    if not plan or plan["sent"]:
+        return
+
+    try:
+        await context.bot.send_message(
+            chat_id=plan["chat_id"],
+            text=(
+                "📅 ТВОЙ ПЛАН ДНЯ!\n\n"
+                f"Дата: {plan['plan_date']}\n\n"
+                f"{plan['plan_text']}"
+            ),
+        )
+
+        conn = db()
+
+        conn.execute(
+            "UPDATE day_plans SET sent = 1 WHERE id = ?",
+            (plan_id,),
+        )
+
+        conn.commit()
+        conn.close()
+
+    except Exception:
+        logger.exception("Ошибка отправки плана")
+
+
+# =========================================================
+# 10. ДНИ РОЖДЕНИЯ: ПРОВЕРКА
+# =========================================================
+
+def birthday_date(year, month, day):
+    if month == 2 and day == 29:
+        if calendar.isleap(year):
+            return datetime(year, 2, 29)
+
+        return datetime(year, 2, 28)
+
+    return datetime(year, month, day)
+
+
+async def check_birthdays(context):
+    conn = db()
+
+    birthdays = conn.execute(
+        "SELECT * FROM birthdays"
+    ).fetchall()
+
+    conn.close()
+
+    for birthday in birthdays:
+        user_id = birthday["user_id"]
+        now = local_now(user_id)
+
+        today = now.date()
+
+        if (today.month, today.day) != (
+            birthday["month"],
+            birthday["day"],
+        ):
+            continue
+
+        if birthday["last_sent_year"] == today.year:
+            continue
+
+        age_text = ""
+
+        if birthday["year"]:
+            age = today.year - birthday["year"]
+
+            age_text = f"\n🎉 Сегодня исполняется {age} лет!"
+
+        try:
+            await context.bot.send_message(
+                chat_id=birthday["chat_id"],
+                text=(
+                    "🎂 СЕГОДНЯ ДЕНЬ РОЖДЕНИЯ!\n\n"
+                    f"🎈 Поздравь: {birthday['name']}\n"
+                    f"🎁 Не забудь поздравить!"
+                    f"{age_text}"
+                ),
+            )
+
+            conn = db()
+
+            conn.execute("""
+                UPDATE birthdays
+                SET last_sent_year = ?
+                WHERE id = ?
+            """, (today.year, birthday["id"]))
+
+            conn.commit()
+            conn.close()
+
+        except Exception:
+            logger.exception("Ошибка поздравления")
+
+
+# =========================================================
+# 11. ВОССТАНОВЛЕНИЕ ЗАДАЧ
+# =========================================================
+
+async def restore_jobs(application):
+    conn = db()
+
+    tasks = conn.execute("""
+        SELECT id FROM reminders
+        WHERE completed = 0 AND sent = 0
+    """).fetchall()
+
+    plans = conn.execute("""
+        SELECT id FROM day_plans
+        WHERE sent = 0
+    """).fetchall()
+
+    conn.close()
+
+    for task in tasks:
+        schedule_task(application, task["id"])
+
+    for plan in plans:
+        schedule_plan(application, plan["id"])
+
+    logger.info(
+        "Восстановлено задач: %s, планов: %s",
+        len(tasks),
+        len(plans),
+    )
+
+
+# =========================================================
+# 12. МОИ ЗАДАЧИ
+# =========================================================
+
+def format_task(task):
+    user_id = task["user_id"]
+
+    dt = utc_to_local(
+        user_id,
+        parse_date(task["remind_at"]),
+    )
+
+    repeat_names = {
+        "none": "Без повтора",
+        "daily": "Каждый день",
+        "weekly": "Каждую неделю",
+        "monthly": "Каждый месяц",
+        "custom": f"Каждые {task['repeat_minutes']} минут",
+    }
+
+    priority_names = {
+        "low": "🟢 Низкий",
+        "medium": "🟡 Средний",
+        "high": "🔴 Высокий",
+    }
+
+    return (
+        f"📝 {task['text']}\n\n"
+        f"📅 {dt.strftime('%d.%m.%Y')}\n"
+        f"🕒 {dt.strftime('%H:%M')}\n"
+        f"⭐ Приоритет: {priority_names.get(task['priority'], 'Средний')}\n"
+        f"🔁 Повтор: {repeat_names.get(task['repeat_type'], 'Нет')}"
+    )
+
 
 async def show_tasks(message, user_id):
-    reminders = get_user_reminders(user_id)
+    tasks = get_tasks(user_id)
 
-    if not reminders:
+    if not tasks:
         await message.reply_text(
             "📭 Активных задач пока нет.",
-            reply_markup=MAIN_MENU
+            reply_markup=MAIN_MENU,
         )
         return
 
     await message.reply_text(
-        f"📋 Твои задачи: {len(reminders)}",
-        reply_markup=MAIN_MENU
+        f"📋 Твои задачи: {len(tasks)}",
+        reply_markup=MAIN_MENU,
     )
 
-    priorities = {
-        "low": "🟢 Низкий",
-        "medium": "🟡 Средний",
-        "high": "🔴 Высокий"
-    }
-
-    repeats = {
-        "none": "Нет",
-        "daily": "Каждый день",
-        "weekly": "Каждую неделю",
-        "monthly": "Каждый месяц"
-    }
-
-    for reminder in reminders[:30]:
-        dt = from_utc(reminder["remind_at"], user_id)
-
+    for task in tasks[:30]:
         await message.reply_text(
-            f"📝 {reminder['text']}\n\n"
-            f"📅 {dt.strftime('%d.%m.%Y в %H:%M')}\n"
-            f"⭐ {priorities.get(reminder['priority'], 'Средний')}\n"
-            f"🔁 {repeats.get(reminder['repeat_type'], 'Нет')}\n"
-            f"⏰ Статус: "
-            f"{'Отправлено' if reminder['sent'] else 'Ожидает'}",
-            reply_markup=reminder_keyboard(reminder["id"])
+            format_task(task),
+            reply_markup=task_keyboard(task["id"]),
         )
 
 
-# =====================================================
-# 9. СТАТИСТИКА
-# =====================================================
+# =========================================================
+# 13. СТАТИСТИКА
+# =========================================================
 
-def get_statistics(user_id):
-    with get_db() as conn:
-        completed = conn.execute("""
-            SELECT COUNT(*) AS n
-            FROM reminders
-            WHERE user_id = ? AND completed = 1
-        """, (user_id,)).fetchone()["n"]
+def statistics(user_id):
+    conn = db()
 
-        active = conn.execute("""
-            SELECT COUNT(*) AS n
-            FROM reminders
-            WHERE user_id = ? AND completed = 0
-        """, (user_id,)).fetchone()["n"]
+    completed = conn.execute("""
+        SELECT COUNT(*) AS total FROM reminders
+        WHERE user_id = ? AND completed = 1
+    """, (user_id,)).fetchone()["total"]
 
-        overdue = conn.execute("""
-            SELECT COUNT(*) AS n
-            FROM reminders
-            WHERE user_id = ?
-              AND completed = 0
-              AND remind_at < ?
-        """, (
+    active = conn.execute("""
+        SELECT COUNT(*) AS total FROM reminders
+        WHERE user_id = ? AND completed = 0
+    """, (user_id,)).fetchone()["total"]
+
+    overdue = 0
+
+    for task in get_tasks(user_id):
+        dt = local_to_utc(
             user_id,
-            datetime.now(UTC).isoformat()
-        )).fetchone()["n"]
+            parse_date(task["remind_at"]),
+        )
+
+        if dt < datetime.now(timezone.utc):
+            overdue += 1
+
+    conn.close()
 
     return completed, active, overdue
 
 
-# =====================================================
-# 10. ДАЙДЖЕСТ
-# =====================================================
+# =========================================================
+# 14. ПОМОЩЬ
+# =========================================================
 
-async def send_digest_for_user(context, user_id, chat_id):
-    today = local_now(user_id).date()
+HELP_TEXT = """
+❓ ПОМОЩЬ ПО БОТУ
 
-    reminders = get_user_reminders(user_id)
+➕ Добавить задачу
+Создавай напоминания о важных делах.
+Можно выбрать дату, время, повторение,
+приоритет и предупреждение заранее.
 
-    today_reminders = []
+📋 Мои задачи
+Здесь отображаются активные задачи.
+Можно отметить их выполненными или удалить.
 
-    for reminder in reminders:
-        dt = from_utc(reminder["remind_at"], user_id)
+🎂 Дни рождения
+Сохраняй дни рождения друзей и близких.
+Бот будет поздравлять тебя каждый год.
 
-        if dt.date() == today:
-            today_reminders.append((reminder, dt))
+📅 План дня
+Создавай целый план на день одним сообщением.
+Не нужно добавлять каждое дело отдельно.
 
-    if not today_reminders:
+📊 Статистика
+Показывает выполненные, активные
+и просроченные задачи.
+
+🌍 Часовой пояс
+Установи своё время относительно UTC.
+Напоминания будут приходить по твоему времени.
+
+🔁 Повторение
+Можно выбрать ежедневное, еженедельное,
+ежемесячное или собственное повторение.
+
+⏰ Предупреждение
+Можно получить уведомление за 5, 10
+или 30 минут до задачи.
+
+Все настройки сохраняются в базе данных.
+"""
+
+
+# =========================================================
+# 15. СОЗДАНИЕ ЗАДАЧИ
+# =========================================================
+
+async def begin_task(message, user_id):
+    context_state = {
+        "step": "task_text",
+    }
+
+    message_text = (
+        "📝 Напиши название задачи:"
+    )
+
+    # Состояние хранится в user_data обработчика.
+    return message_text
+
+
+# =========================================================
+# 16. ОБРАБОТКА ТЕКСТА
+# =========================================================
+
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.message
+
+    if not message or not message.text:
         return
 
-    lines = [
-        "☀️ ДОБРОЕ УТРО!\n",
-        "Твои задачи на сегодня:\n"
-    ]
+    user_id = update.effective_user.id
+    chat_id = update.effective_chat.id
+    text = message.text.strip()
 
-    for index, (reminder, dt) in enumerate(
-        today_reminders,
-        start=1
-    ):
-        lines.append(
-            f"{index}. {dt.strftime('%H:%M')} — "
-            f"{reminder['text']}"
+    state = context.user_data.get("state")
+
+    # НАЗАД
+    if text == BACK:
+        context.user_data.clear()
+
+        await message.reply_text(
+            "🏠 Главное меню",
+            reply_markup=MAIN_MENU,
+        )
+        return
+
+    # ГЛАВНОЕ МЕНЮ
+    if text == "➕ Добавить задачу":
+        context.user_data.clear()
+        context.user_data["state"] = "task_text"
+
+        await message.reply_text(
+            "📝 Напиши название задачи:",
+            reply_markup=back_keyboard(),
+        )
+        return
+
+    if text == "📋 Мои задачи":
+        context.user_data.clear()
+        await show_tasks(message, user_id)
+        return
+
+    if text == "🎂 Дни рождения":
+        context.user_data.clear()
+
+        await show_birthdays(message, user_id)
+        return
+
+    if text == "📅 План дня":
+        context.user_data.clear()
+
+        await message.reply_text(
+            "📅 ПЛАН ДНЯ\n\n"
+            "Напиши дату, для которой создаём план.\n\n"
+            "Формат: ДД.ММ.ГГГГ",
+            reply_markup=back_keyboard(),
         )
 
-    try:
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text="\n".join(lines)
+        context.user_data["state"] = "plan_date"
+        return
+
+    if text == "📊 Статистика":
+        context.user_data.clear()
+
+        completed, active, overdue = statistics(user_id)
+
+        await message.reply_text(
+            "📊 ТВОЯ СТАТИСТИКА\n\n"
+            f"✅ Выполнено: {completed}\n"
+            f"📌 Активных: {active}\n"
+            f"⚠️ Просроченных: {overdue}",
+            reply_markup=MAIN_MENU,
+        )
+        return
+
+    if text == "🌍 Часовой пояс":
+        context.user_data.clear()
+
+        offset = get_offset(user_id)
+
+        sign = "+" if offset >= 0 else ""
+
+        await message.reply_text(
+            "🌍 НАСТРОЙКА ЧАСОВОГО ПОЯСА\n\n"
+            f"Текущее смещение: UTC{sign}{offset:g}\n\n"
+            "Введи своё смещение относительно UTC.\n\n"
+            "Примеры:\n"
+            "Москва: +3\n"
+            "Екатеринбург: +5\n"
+            "Калининград: +2\n"
+            "Берлин зимой: +1\n"
+            "Берлин летом: +2\n\n"
+            "Можно использовать дробные значения, например +5.5.",
+            reply_markup=back_keyboard(),
         )
 
-    except Exception:
-        logger.exception("Ошибка дайджеста")
+        context.user_data["state"] = "timezone"
+        return
 
+    if text == "❓ Помощь":
+        context.user_data.clear()
 
-async def daily_digest(context):
-    user_id, chat_id = context.job.data
+        await message.reply_text(
+            HELP_TEXT,
+            reply_markup=MAIN_MENU,
+        )
+        return
 
-    await send_digest_for_user(
-        context,
-        user_id,
-        chat_id
+    # ЧАСОВОЙ ПОЯС
+    if state == "timezone":
+        try:
+            offset = float(text.replace(",", "."))
+
+            if not -12 <= offset <= 14:
+                raise ValueError
+
+            set_offset(user_id, chat_id, offset)
+
+            context.user_data.clear()
+
+            sign = "+" if offset >= 0 else ""
+
+            await message.reply_text(
+                f"✅ Часовой пояс установлен: UTC{sign}{offset:g}\n\n"
+                f"Твоё местное время: "
+                f"{local_now(user_id).strftime('%H:%M')}",
+                reply_markup=MAIN_MENU,
+            )
+
+        except ValueError:
+            await message.reply_text(
+                "❌ Введи число от -12 до +14.\n"
+                "Например: +5"
+            )
+
+        return
+
+    # СОЗДАНИЕ ЗАДАЧИ
+    if state == "task_text":
+        if not text or len(text) > 500:
+            await message.reply_text(
+                "Название должно содержать от 1 до 500 символов."
+            )
+            return
+
+        context.user_data["task_text"] = text
+        context.user_data["state"] = "task_datetime"
+
+        await message.reply_text(
+            "📅 Введи дату и время.\n\n"
+            "Формат: ДД.ММ.ГГГГ ЧЧ:ММ\n\n"
+            "Можно выбрать несколько времён.\n"
+            "Разделяй их точкой с запятой.\n\n"
+            "Пример:\n"
+            "10.12.2026 10:00; 10.12.2026 18:00"
+        )
+        return
+
+    if state == "task_datetime":
+        try:
+            values = [
+                x.strip()
+                for x in text.split(";")
+                if x.strip()
+            ]
+
+            dates = [
+                datetime.strptime(
+                    x,
+                    "%d.%m.%Y %H:%M",
+                )
+                for x in values
+            ]
+
+            if not dates or len(dates) > 10:
+                raise ValueError
+
+            now = local_now(user_id)
+
+            if any(x <= now for x in dates):
+                await message.reply_text(
+                    "❌ Все даты должны быть в будущем."
+                )
+                return
+
+            context.user_data["task_dates"] = dates
+            context.user_data["state"] = "task_repeat"
+
+            await message.reply_text(
+                "🔁 Выбери повторение:",
+                reply_markup=repeat_keyboard(),
+            )
+
+        except ValueError:
+            await message.reply_text(
+                "❌ Проверь формат даты.\n"
+                "Пример: 10.12.2026 18:30"
+            )
+
+        return
+
+    if state == "task_custom":
+        try:
+            parts = text.lower().split()
+
+            if len(parts) != 2:
+                raise ValueError
+
+            number = float(parts[0])
+            unit = parts[1]
+
+            multipliers = {
+                "минут": 1,
+                "минута": 1,
+                "минуты": 1,
+                "час": 60,
+                "часа": 60,
+                "часов": 60,
+                "день": 1440,
+                "дня": 1440,
+                "дней": 1440,
+                "неделя": 10080,
+                "недели": 10080,
+                "недель": 10080,
+                "месяц": 43200,
+                "месяца": 43200,
+                "месяцев": 43200,
+            }
+
+            if unit not in multipliers:
+                raise ValueError
+
+            minutes = int(number * multipliers[unit])
+
+            if not 60 <= minutes <= 262800:
+                raise ValueError
+
+            context.user_data["repeat_type"] = "custom"
+            context.user_data["repeat_minutes"] = minutes
+            context.user_data["state"] = "task_priority"
+
+            await message.reply_text(
+                "⭐ Выбери приоритет:",
+                reply_markup=priority_keyboard(),
+            )
+
+        except (ValueError, OverflowError):
+            await message.reply_text(
+                "❌ Неверный интервал.\n\n"
+                "Примеры:\n"
+                "1 час\n"
+                "12 часов\n"
+                "3 дня\n"
+                "2 недели\n"
+                "6 месяцев"
+            )
+
+        return
+
+    # СОЗДАНИЕ ПЛАНА ДНЯ
+    if state == "plan_date":
+        try:
+            dt = datetime.strptime(text, "%d.%m.%Y")
+
+            if dt.date() < local_now(user_id).date():
+                raise ValueError
+
+            context.user_data["plan_date"] = dt.date().isoformat()
+            context.user_data["state"] = "plan_text"
+
+            await message.reply_text(
+                "📝 Теперь напиши весь план на этот день.\n\n"
+                "Каждое дело можно записать с новой строки.\n\n"
+                "Например:\n"
+                "09:00 — Завтрак\n"
+                "10:00 — Учёба\n"
+                "15:00 — Прогулка\n"
+                "18:00 — Отдых"
+            )
+
+        except ValueError:
+            await message.reply_text(
+                "❌ Введи дату в формате ДД.ММ.ГГГГ."
+            )
+
+        return
+
+    if state == "plan_text":
+        if not text or len(text) > 3500:
+            await message.reply_text(
+                "План должен содержать от 1 до 3500 символов."
+            )
+            return
+
+        context.user_data["plan_text"] = text
+        context.user_data["state"] = "plan_time"
+
+        await message.reply_text(
+            "⏰ Во сколько отправить тебе весь план?\n\n"
+            "Формат: ЧЧ:ММ\n"
+            "Например: 08:00"
+        )
+        return
+
+    if state == "plan_time":
+        try:
+            plan_time = datetime.strptime(text, "%H:%M").time()
+
+            plan_date = datetime.fromisoformat(
+                context.user_data["plan_date"]
+            ).date()
+
+            dt = datetime.combine(plan_date, plan_time)
+
+            if dt <= local_now(user_id):
+                await message.reply_text(
+                    "❌ Время отправки должно быть в будущем."
+                )
+                return
+
+            plan_id = save_plan(
+                user_id,
+                chat_id,
+                plan_date.isoformat(),
+                context.user_data["plan_text"],
+                dt,
+            )
+
+            schedule_plan(context.application, plan_id)
+
+            plan_text = context.user_data["plan_text"]
+
+            context.user_data.clear()
+
+            await message.reply_text(
+                "✅ ПЛАН ДНЯ СОХРАНЁН!\n\n"
+                f"📅 {plan_date.strftime('%d.%m.%Y')}\n"
+                f"🕒 Отправка: {plan_time.strftime('%H:%M')}\n\n"
+                f"{plan_text}",
+                reply_markup=MAIN_MENU,
+            )
+
+        except ValueError:
+            await message.reply_text(
+                "❌ Введи время в формате ЧЧ:ММ."
+            )
+
+        return
+
+    # ДОБАВЛЕНИЕ ДНЯ РОЖДЕНИЯ
+    if state == "birthday_name":
+        if not text or len(text) > 100:
+            await message.reply_text("Слишком длинное имя.")
+            return
+
+        context.user_data["birthday_name"] = text
+        context.user_data["state"] = "birthday_date"
+
+        await message.reply_text(
+            "📅 Введи дату рождения.\n\n"
+            "Формат: ДД.ММ.ГГГГ\n\n"
+            "Если год рождения неизвестен, укажи 01.01.2000.\n"
+            "В этом случае возраст отображаться не будет."
+        )
+        return
+
+    if state == "birthday_date":
+        try:
+            dt = datetime.strptime(text, "%d.%m.%Y")
+
+            if dt.date() > local_now(user_id).date():
+                raise ValueError
+
+            year = dt.year
+
+            if year == 2000 and dt.month == 1 and dt.day == 1:
+                year = 0
+
+            birthday_id = add_birthday(
+                user_id,
+                chat_id,
+                context.user_data["birthday_name"],
+                dt.month,
+                dt.day,
+                year,
+            )
+
+            name = context.user_data["birthday_name"]
+
+            context.user_data.clear()
+
+            await message.reply_text(
+                "🎂 День рождения добавлен!\n\n"
+                f"🎈 {name}\n"
+                f"📅 {dt.strftime('%d.%m')}\n\n"
+                "Я буду поздравлять тебя каждый год.",
+                reply_markup=MAIN_MENU,
+            )
+
+        except ValueError:
+            await message.reply_text(
+                "❌ Проверь дату. Формат: ДД.ММ.ГГГГ."
+            )
+
+        return
+
+    await message.reply_text(
+        "Выбери нужный раздел в меню.",
+        reply_markup=MAIN_MENU,
     )
 
 
-# =====================================================
-# 11. ДНИ РОЖДЕНИЯ
-# =====================================================
-
-def add_birthday(user_id, chat_id, name, month, day):
-    with get_db() as conn:
-        cursor = conn.execute("""
-            INSERT INTO birthdays (
-                user_id, chat_id, name, month, day
-            )
-            VALUES (?, ?, ?, ?, ?)
-        """, (
-            user_id,
-            chat_id,
-            name,
-            month,
-            day
-        ))
-
-        return cursor.lastrowid
-
-
-def get_birthdays(user_id):
-    with get_db() as conn:
-        return conn.execute("""
-            SELECT *
-            FROM birthdays
-            WHERE user_id = ?
-            ORDER BY month, day
-        """, (user_id,)).fetchall()
-
-
-def delete_birthday(birthday_id, user_id):
-    with get_db() as conn:
-        cursor = conn.execute("""
-            DELETE FROM birthdays
-            WHERE id = ? AND user_id = ?
-        """, (birthday_id, user_id))
-
-        return cursor.rowcount > 0
-
-
-def next_birthday(month, day, today):
-    year = today.year
-
-    try:
-        birthday = date(year, month, day)
-    except ValueError:
-        return None
-
-    if birthday < today:
-        year += 1
-
-        try:
-            birthday = date(year, month, day)
-        except ValueError:
-            return None
-
-    return birthday
-
-
-async def birthday_daily_check(context):
-    user_id, chat_id = context.job.data
-
-    today = local_now(user_id).date()
-
-    birthdays = get_birthdays(user_id)
-
-    for birthday in birthdays:
-        target = next_birthday(
-            birthday["month"],
-            birthday["day"],
-            today
-        )
-
-        if target is None:
-            continue
-
-        days_left = (target - today).days
-
-        if days_left not in (7, 3, 1):
-            continue
-
-        if days_left == 7:
-            text = (
-                "🎂 СКОРО ДЕНЬ РОЖДЕНИЯ!\n\n"
-                f"Через неделю день рождения у: "
-                f"{birthday['name']}!"
-            )
-
-        elif days_left == 3:
-            text = (
-                "🎉 УЖЕ СОВСЕМ СКОРО!\n\n"
-                f"Через 3 дня день рождения у: "
-                f"{birthday['name']}!"
-            )
-
-        else:
-            text = (
-                "🎁 НЕ ЗАБУДЬ!\n\n"
-                f"Завтра день рождения у: "
-                f"{birthday['name']}!"
-            )
-
-        try:
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text=text
-            )
-
-        except Exception:
-            logger.exception("Ошибка уведомления о дне рождения")
-
+# =========================================================
+# 17. СПИСОК ДНЕЙ РОЖДЕНИЯ
+# =========================================================
 
 async def show_birthdays(message, user_id):
     birthdays = get_birthdays(user_id)
@@ -921,682 +1518,413 @@ async def show_birthdays(message, user_id):
     keyboard = [
         [InlineKeyboardButton(
             "➕ Добавить день рождения",
-            callback_data="birthday:add"
+            callback_data="birthday_add",
         )]
     ]
 
-    lines = ["🎂 ТВОИ ДНИ РОЖДЕНИЯ\n"]
-
-    for birthday in birthdays[:30]:
-        lines.append(
-            f"🎈 {birthday['name']} — "
-            f"{birthday['day']:02d}.{birthday['month']:02d}"
-        )
-
+    for birthday in birthdays:
         keyboard.append([
             InlineKeyboardButton(
-                f"🗑 Удалить: {birthday['name'][:25]}",
-                callback_data=f"birthday:del:{birthday['id']}"
+                f"🎂 {birthday['name']} — "
+                f"{birthday['day']:02d}.{birthday['month']:02d}",
+                callback_data=f"birthday_view:{birthday['id']}",
             )
         ])
 
-    if not birthdays:
-        lines.append("Пока нет добавленных дней рождения.")
-
     keyboard.append([
         InlineKeyboardButton(
-            "⬅️ Главное меню",
-            callback_data="home"
+            "⬅️ Назад",
+            callback_data="home",
         )
     ])
 
-    await message.reply_text(
-        "\n".join(lines),
-        reply_markup=InlineKeyboardMarkup(keyboard)
-    )
+    text = "🎂 ДНИ РОЖДЕНИЯ"
 
-
-# =====================================================
-# 12. ПЕРСОНАЛЬНЫЕ ЕЖЕДНЕВНЫЕ ЗАДАЧИ
-# =====================================================
-
-def schedule_user_daily_jobs(application, user_id, chat_id):
-    queue = application.job_queue
-
-    for name in (
-        f"digest_{user_id}",
-        f"birthdays_{user_id}"
-    ):
-        for job in queue.get_jobs_by_name(name):
-            job.schedule_removal()
-
-    tz = get_user_timezone(user_id)
-
-    queue.run_daily(
-        daily_digest,
-        time=time(hour=8, minute=0, tzinfo=tz),
-        data=(user_id, chat_id),
-        name=f"digest_{user_id}"
-    )
-
-    queue.run_daily(
-        birthday_daily_check,
-        time=time(hour=9, minute=0, tzinfo=tz),
-        data=(user_id, chat_id),
-        name=f"birthdays_{user_id}"
-    )
-
-
-# =====================================================
-# 13. НАСТРОЙКИ
-# =====================================================
-
-async def show_settings(message, user_id):
-    timezone_name = get_timezone_name(user_id)
+    if not birthdays:
+        text += "\n\nПока нет сохранённых дней рождения."
 
     await message.reply_text(
-        "⚙️ НАСТРОЙКИ\n\n"
-        f"🌍 Текущий часовой пояс:\n"
-        f"{timezone_name}\n\n"
-        "Все новые задачи и ежедневные уведомления "
-        "используют твой часовой пояс.",
-        reply_markup=settings_keyboard()
+        text,
+        reply_markup=InlineKeyboardMarkup(keyboard),
     )
 
 
-async def change_timezone(update, context):
+# =========================================================
+# 18. ОБРАБОТКА INLINE-КНОПОК
+# =========================================================
+
+async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    user_id = query.from_user.id
 
-    user_states[user_id] = {
-        "step": "timezone"
-    }
-
-    await query.edit_message_text(
-        "🌍 ИЗМЕНЕНИЕ ЧАСОВОГО ПОЯСА\n\n"
-        "Напиши свой часовой пояс.\n\n"
-        "Примеры:\n"
-        "Europe/Berlin\n"
-        "Asia/Yekaterinburg\n"
-        "Europe/Moscow\n"
-        "UTC+5\n"
-        "UTC-4\n\n"
-        "Для Германии лучше писать Europe/Berlin, "
-        "чтобы летнее и зимнее время менялось автоматически."
-    )
-
-
-async def save_timezone(update, context, value):
-    user_id = update.effective_user.id
-    chat_id = update.effective_chat.id
-
-    try:
-        tz = get_timezone(value)
-    except ValueError:
-        await update.message.reply_text(
-            "❌ Не удалось распознать часовой пояс.\n\n"
-            "Попробуй, например: Europe/Berlin или UTC+5."
-        )
-        return
-
-    with get_db() as conn:
-        conn.execute("""
-            UPDATE users
-            SET timezone = ?
-            WHERE user_id = ?
-        """, (value, user_id))
-
-    user_states.pop(user_id, None)
-
-    schedule_user_daily_jobs(
-        context.application,
-        user_id,
-        chat_id
-    )
-
-    await update.message.reply_text(
-        "✅ Часовой пояс успешно изменён!\n\n"
-        f"🌍 {value}\n"
-        f"🕒 Текущее время: "
-        f"{datetime.now(tz).strftime('%d.%m.%Y %H:%M')}",
-        reply_markup=MAIN_MENU
-    )
-
-
-# =====================================================
-# 14. СОЗДАНИЕ ЗАДАЧ
-# =====================================================
-
-async def start_task(message, user_id):
-    user_states[user_id] = {
-        "step": "task_text"
-    }
-
-    await message.reply_text(
-        "📝 Напиши название задачи.",
-        reply_markup=back_keyboard()
-    )
-
-
-async def start_birthday(message, user_id):
-    user_states[user_id] = {
-        "step": "birthday_name"
-    }
-
-    await message.reply_text(
-        "🎂 Как зовут именинника?",
-        reply_markup=back_keyboard()
-    )
-
-
-# =====================================================
-# 15. ОБРАБОТКА ТЕКСТОВ
-# =====================================================
-
-async def handle_text(update, context):
-    message = update.message
-    user_id = update.effective_user.id
-    chat_id = update.effective_chat.id
-    text = message.text.strip()
-
-    register_user(user_id, chat_id)
-
-    # Назад
-    if text == "⬅️ Назад":
-        user_states.pop(user_id, None)
-
-        await message.reply_text(
-            "Главное меню.",
-            reply_markup=MAIN_MENU
-        )
-        return
-
-    # Отмена
-    if text == "❌ Отмена":
-        user_states.pop(user_id, None)
-
-        await message.reply_text(
-            "Действие отменено.",
-            reply_markup=MAIN_MENU
-        )
-        return
-
-    # Главное меню
-    if text == "➕ Добавить задачу":
-        await start_task(message, user_id)
-        return
-
-    if text == "📋 Мои задачи":
-        user_states.pop(user_id, None)
-        await show_tasks(message, user_id)
-        return
-
-    if text == "🎂 Дни рождения":
-        user_states.pop(user_id, None)
-        await show_birthdays(message, user_id)
-        return
-
-    if text == "📊 Статистика":
-        user_states.pop(user_id, None)
-
-        completed, active, overdue = get_statistics(user_id)
-
-        await message.reply_text(
-            "📊 ТВОЯ СТАТИСТИКА\n\n"
-            f"✅ Выполнено: {completed}\n"
-            f"📌 Активных: {active}\n"
-            f"⚠️ Просроченных: {overdue}",
-            reply_markup=MAIN_MENU
-        )
-        return
-
-    if text == "☀️ Дайджест":
-        user_states.pop(user_id, None)
-
-        await send_digest_for_user(
-            context,
-            user_id,
-            chat_id
-        )
-
-        return
-
-    if text == "⚙️ Настройки":
-        user_states.pop(user_id, None)
-        await show_settings(message, user_id)
-        return
-
-    state = user_states.get(user_id)
-
-    if not state:
-        await message.reply_text(
-            "Выбери действие в меню.",
-            reply_markup=MAIN_MENU
-        )
-        return
-
-    step = state["step"]
-
-    # Часовой пояс
-    if step == "timezone":
-        await save_timezone(update, context, text)
-        return
-
-    # Название задачи
-    if step == "task_text":
-        if not text or len(text) > 500:
-            await message.reply_text(
-                "Название должно содержать от 1 до 500 символов."
-            )
-            return
-
-        state["text"] = text
-        state["step"] = "task_datetime"
-
-        await message.reply_text(
-            "📅 Введи дату и время.\n\n"
-            "Формат: ДД.ММ.ГГГГ ЧЧ:ММ\n"
-            "Например: 10.12.2026 18:30\n\n"
-            f"Твой часовой пояс: {get_timezone_name(user_id)}"
-        )
-        return
-
-    # Дата задачи
-    if step == "task_datetime":
-        try:
-            dt = datetime.strptime(
-                text,
-                "%d.%m.%Y %H:%M"
-            ).replace(tzinfo=get_user_timezone(user_id))
-
-            if dt <= local_now(user_id):
-                raise ValueError
-
-        except ValueError:
-            await message.reply_text(
-                "❌ Неверная дата или время.\n"
-                "Введи будущую дату в формате ДД.ММ.ГГГГ ЧЧ:ММ."
-            )
-            return
-
-        state["remind_at"] = dt
-        state["step"] = "task_repeat"
-
-        await message.reply_text(
-            "🔁 Как часто повторять задачу?",
-            reply_markup=repeat_keyboard()
-        )
-        return
-
-    # Имя именинника
-    if step == "birthday_name":
-        if len(text) > 100:
-            await message.reply_text(
-                "Имя слишком длинное."
-            )
-            return
-
-        state["name"] = text
-        state["step"] = "birthday_date"
-
-        await message.reply_text(
-            "📅 Напиши дату рождения.\n\n"
-            "Формат: ДД.ММ\n"
-            "Например: 25.12"
-        )
-        return
-
-    # Дата рождения
-    if step == "birthday_date":
-        try:
-            birthday = datetime.strptime(
-                text,
-                "%d.%m"
-            )
-
-            month = birthday.month
-            day = birthday.day
-
-            date(2000, month, day)
-
-        except ValueError:
-            await message.reply_text(
-                "❌ Неверная дата.\n"
-                "Пример: 25.12"
-            )
-            return
-
-        add_birthday(
-            user_id,
-            chat_id,
-            state["name"],
-            month,
-            day
-        )
-
-        user_states.pop(user_id, None)
-
-        await message.reply_text(
-            "🎂 День рождения успешно добавлен!\n\n"
-            f"Именинник: {state['name']}\n"
-            f"Дата: {day:02d}.{month:02d}\n\n"
-            "Я напомню за неделю, 3 дня и 1 день.",
-            reply_markup=MAIN_MENU
-        )
-        return
-
-
-# =====================================================
-# 16. INLINE-КНОПКИ
-# =====================================================
-
-async def handle_callback(update, context):
-    query = update.callback_query
     await query.answer()
 
     user_id = query.from_user.id
+    chat_id = query.message.chat_id
     data = query.data
 
-    # Главное меню
+    # ГЛАВНОЕ МЕНЮ
     if data == "home":
-        user_states.pop(user_id, None)
+        context.user_data.clear()
 
         await query.edit_message_text(
-            "🏠 Главное меню."
+            "🏠 Главное меню"
+        )
+
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text="Выбери нужный раздел:",
+            reply_markup=MAIN_MENU,
         )
         return
 
-    # Настройки времени
-    if data == "timezone:change":
-        await change_timezone(update, context)
-        return
-
-    # Добавить день рождения
-    if data == "birthday:add":
-        user_states[user_id] = {
-            "step": "birthday_name"
-        }
-
-        await query.message.reply_text(
-            "🎂 Как зовут именинника?",
-            reply_markup=back_keyboard()
-        )
-        return
-
-    # Удалить день рождения
-    if data.startswith("birthday:del:"):
-        try:
-            birthday_id = int(data.split(":")[2])
-        except ValueError:
-            return
-
-        deleted = delete_birthday(
-            birthday_id,
-            user_id
-        )
-
-        await query.edit_message_text(
-            "🗑 День рождения удалён."
-            if deleted
-            else "Запись уже отсутствует."
-        )
-        return
-
-    # Повторение
+    # ПОВТОРЕНИЕ
     if data.startswith("repeat:"):
-        state = user_states.get(user_id)
+        state = context.user_data
 
-        if not state or state.get("step") != "task_repeat":
+        repeat_type = data.split(":", 1)[1]
+
+        if state.get("state") != "task_repeat":
+            await query.edit_message_text(
+                "Начни создание задачи заново."
+            )
             return
 
-        repeat = data.split(":")[1]
-
-        if repeat not in ("none", "daily", "weekly", "monthly"):
+        if repeat_type not in (
+            "none",
+            "daily",
+            "weekly",
+            "monthly",
+            "custom",
+        ):
             return
 
-        state["repeat_type"] = repeat
-        state["step"] = "task_priority"
+        if repeat_type == "custom":
+            state["state"] = "task_custom"
+
+            await query.edit_message_text(
+                "⚙️ Введи собственный интервал повторения.\n\n"
+                "От 1 часа до 6 месяцев.\n\n"
+                "Примеры:\n"
+                "1 час\n"
+                "12 часов\n"
+                "3 дня\n"
+                "2 недели\n"
+                "6 месяцев"
+            )
+            return
+
+        state["repeat_type"] = repeat_type
+        state["repeat_minutes"] = 0
+        state["state"] = "task_priority"
 
         await query.edit_message_text(
             "⭐ Выбери приоритет:",
-            reply_markup=priority_keyboard()
+            reply_markup=priority_keyboard(),
         )
         return
 
-    # Приоритет
+    # ПРИОРИТЕТ
     if data.startswith("priority:"):
-        state = user_states.get(user_id)
+        state = context.user_data
 
-        if not state or state.get("step") != "task_priority":
+        if state.get("state") != "task_priority":
             return
 
-        priority = data.split(":")[1]
+        priority = data.split(":", 1)[1]
 
         if priority not in ("low", "medium", "high"):
             return
 
         state["priority"] = priority
-        state["step"] = "task_advance"
+        state["state"] = "task_advance"
 
         await query.edit_message_text(
             "⏰ Нужно ли предупредить заранее?",
-            reply_markup=advance_keyboard()
+            reply_markup=advance_keyboard(),
         )
         return
 
-    # Предупреждение
+    # ПРЕДУПРЕЖДЕНИЕ
     if data.startswith("advance:"):
-        state = user_states.get(user_id)
+        state = context.user_data
 
-        if not state or state.get("step") != "task_advance":
+        if state.get("state") != "task_advance":
             return
 
         try:
-            advance = int(data.split(":")[1])
+            advance = int(data.split(":", 1)[1])
         except ValueError:
             return
 
         if advance not in (0, 5, 10, 30):
             return
 
-        reminder_id = add_reminder(
-            user_id,
-            query.message.chat_id,
-            state["text"],
-            state["remind_at"],
-            state["repeat_type"],
-            state["priority"],
-            advance
-        )
+        dates = state["task_dates"]
 
-        schedule_reminder(
-            context.application,
-            reminder_id
-        )
+        created = []
 
-        text = state["text"]
-        dt = state["remind_at"]
+        for dt in dates:
+            task_id = add_task(
+                user_id=user_id,
+                chat_id=chat_id,
+                text=state["task_text"],
+                remind_at=dt,
+                repeat_type=state["repeat_type"],
+                priority=state["priority"],
+                advance=advance,
+                repeat_minutes=state.get("repeat_minutes", 0),
+            )
 
-        user_states.pop(user_id, None)
+            schedule_task(
+                context.application,
+                task_id,
+            )
+
+            created.append(dt)
+
+        task_text = state["task_text"]
+        repeat_type = state["repeat_type"]
+
+        state.clear()
 
         await query.edit_message_text(
             "✅ ЗАДАЧА СОЗДАНА!\n\n"
-            f"📝 {text}\n"
-            f"📅 {dt.strftime('%d.%m.%Y %H:%M')}\n"
-            f"🔁 Повтор: {state['repeat_type']}\n"
-            f"⏰ Предупреждение: {advance} минут"
+            f"📝 {task_text}\n"
+            f"📌 Количество времён: {len(created)}\n"
+            f"🔁 Повторение: {repeat_type}\n"
+            f"⏰ Предупреждение: {advance} мин."
+        )
+
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text="Задача сохранена. Главное меню:",
+            reply_markup=MAIN_MENU,
         )
         return
 
-    # Выполнение
-    if data.startswith("done:"):
+    # ДОБАВИТЬ ДЕНЬ РОЖДЕНИЯ
+    if data == "birthday_add":
+        context.user_data.clear()
+        context.user_data["state"] = "birthday_name"
+
+        await query.edit_message_text(
+            "🎂 Напиши имя человека, чей день рождения нужно сохранить."
+        )
+        return
+
+    # ПРОСМОТР ДНЯ РОЖДЕНИЯ
+    if data.startswith("birthday_view:"):
         try:
-            reminder_id = int(data.split(":")[1])
+            birthday_id = int(data.split(":")[1])
         except ValueError:
             return
 
-        reminder = complete_reminder(
-            reminder_id,
-            user_id
+        birthday = next(
+            (
+                b for b in get_birthdays(user_id)
+                if b["id"] == birthday_id
+            ),
+            None,
         )
 
-        if not reminder:
+        if not birthday:
+            await query.edit_message_text(
+                "День рождения не найден.",
+                reply_markup=inline_back(),
+            )
+            return
+
+        await query.edit_message_text(
+            "🎂 ДЕНЬ РОЖДЕНИЯ\n\n"
+            f"Имя: {birthday['name']}\n"
+            f"Дата: {birthday['day']:02d}.{birthday['month']:02d}",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton(
+                    "🗑 Удалить",
+                    callback_data=f"birthday_delete:{birthday_id}",
+                )],
+                [InlineKeyboardButton(
+                    "⬅️ К списку",
+                    callback_data="birthday_list",
+                )],
+            ]),
+        )
+        return
+
+    if data == "birthday_list":
+        await query.delete_message()
+
+        await show_birthdays(
+            await context.bot.get_chat(chat_id),
+            user_id,
+        )
+        return
+
+    # УДАЛЕНИЕ ДНЯ РОЖДЕНИЯ
+    if data.startswith("birthday_delete:"):
+        try:
+            birthday_id = int(data.split(":")[1])
+        except ValueError:
+            return
+
+        deleted = delete_birthday(birthday_id, user_id)
+
+        await query.edit_message_text(
+            "✅ День рождения удалён."
+            if deleted
+            else "День рождения уже отсутствует.",
+            reply_markup=inline_back(),
+        )
+        return
+
+    # ВЫПОЛНЕНИЕ ЗАДАЧИ
+    if data.startswith("done:"):
+        try:
+            task_id = int(data.split(":")[1])
+        except ValueError:
+            return
+
+        task = finish_task(task_id, user_id)
+
+        if not task:
             await query.edit_message_text(
                 "Задача уже выполнена или удалена."
             )
             return
 
-        remove_jobs(
-            context.application,
-            reminder_id
-        )
+        remove_jobs(context.application, "task_main", task_id)
+        remove_jobs(context.application, "task_early", task_id)
 
         next_message = ""
 
-        repeat = reminder["repeat_type"]
+        next_date = next_repeat(task)
 
-        if repeat in ("daily", "weekly", "monthly"):
-            old_date = datetime.fromisoformat(
-                reminder["remind_at"]
-            ).astimezone(UTC)
-
-            old_local = old_date.astimezone(
-                get_user_timezone(user_id)
+        if next_date:
+            next_id = add_task(
+                user_id=user_id,
+                chat_id=task["chat_id"],
+                text=task["text"],
+                remind_at=next_date,
+                repeat_type=task["repeat_type"],
+                priority=task["priority"],
+                advance=task["remind_before_minutes"],
+                repeat_minutes=task["repeat_minutes"],
             )
 
-            next_date = calculate_next_date(
-                old_local,
-                repeat,
-                user_id
+            schedule_task(context.application, next_id)
+
+            next_message = (
+                "\n\n🔁 Следующее повторение:\n"
+                f"{next_date.strftime('%d.%m.%Y %H:%M')}"
             )
-
-            if next_date:
-                next_id = add_reminder(
-                    reminder["user_id"],
-                    reminder["chat_id"],
-                    reminder["text"],
-                    next_date,
-                    repeat,
-                    reminder["priority"],
-                    reminder["remind_before_minutes"]
-                )
-
-                schedule_reminder(
-                    context.application,
-                    next_id
-                )
-
-                next_message = (
-                    "\n\n🔁 Следующее повторение:\n"
-                    f"{next_date.strftime('%d.%m.%Y %H:%M')}"
-                )
 
         await query.edit_message_text(
             "✅ Задача выполнена!" + next_message
         )
         return
 
-    # Удаление
+    # УДАЛЕНИЕ ЗАДАЧИ
     if data.startswith("delete:"):
         try:
-            reminder_id = int(data.split(":")[1])
+            task_id = int(data.split(":")[1])
         except ValueError:
             return
 
-        deleted = delete_reminder(
-            reminder_id,
-            user_id
-        )
+        deleted = delete_task(task_id, user_id)
 
-        remove_jobs(
-            context.application,
-            reminder_id
-        )
+        if deleted:
+            remove_jobs(context.application, "task_main", task_id)
+            remove_jobs(context.application, "task_early", task_id)
 
         await query.edit_message_text(
             "🗑 Задача удалена."
             if deleted
-            else "Задача уже отсутствует."
+            else "Задача уже удалена."
         )
         return
 
 
-# =====================================================
-# 17. КОМАНДЫ
-# =====================================================
+# =========================================================
+# 19. КОМАНДЫ И ЗАПУСК
+# =========================================================
 
-async def start(update, context):
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     chat_id = update.effective_chat.id
 
-    user_states.pop(user_id, None)
+    context.user_data.clear()
 
-    register_user(user_id, chat_id)
+    # Регистрируем пользователя, если его ещё нет.
+    conn = db()
 
-    schedule_user_daily_jobs(
-        context.application,
-        user_id,
-        chat_id
-    )
+    conn.execute("""
+        INSERT OR IGNORE INTO users (
+            user_id,
+            chat_id,
+            utc_offset
+        )
+        VALUES (?, ?, 5)
+    """, (user_id, chat_id))
 
-    await update.message.reply_text(
-        "👋 ПРИВЕТ! Я ТВОЙ ПЛАНИРОВЩИК.\n\n"
-        "Я умею:\n\n"
-        "➕ Создавать задачи\n"
-        "🔁 Повторять задачи\n"
-        "⏰ Напоминать заранее\n"
-        "🎂 Напоминать о днях рождения\n"
-        "☀️ Отправлять утренний дайджест\n"
-        "📊 Вести статистику\n"
-        "🌍 Работать с твоим часовым поясом\n\n"
-        "Выбирай действие в меню!",
-        reply_markup=MAIN_MENU
-    )
+    conn.execute("""
+        UPDATE users
+        SET chat_id = ?
+        WHERE user_id = ?
+    """, (chat_id, user_id))
 
+    conn.commit()
+    conn.close()
 
-async def cancel(update, context):
-    user_states.pop(
-        update.effective_user.id,
-        None
-    )
+    offset = get_offset(user_id)
+
+    sign = "+" if offset >= 0 else ""
 
     await update.message.reply_text(
-        "Действие отменено.",
-        reply_markup=MAIN_MENU
+        "👋 ДОБРО ПОЖАЛОВАТЬ!\n\n"
+        "Я твой личный планировщик.\n\n"
+        "📌 Создавай задачи\n"
+        "🔁 Настраивай повторения\n"
+        "🎂 Запоминай дни рождения\n"
+        "📅 Планируй целый день\n"
+        "🌍 Используй свой часовой пояс\n"
+        "📊 Следи за статистикой\n\n"
+        f"Твой часовой пояс: UTC{sign}{offset:g}\n\n"
+        "Выбирай раздел в меню 👇",
+        reply_markup=MAIN_MENU,
     )
 
 
-# =====================================================
-# 18. ЗАПУСК
-# =====================================================
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.clear()
+
+    await update.message.reply_text(
+        "Главное меню:",
+        reply_markup=MAIN_MENU,
+    )
+
 
 async def post_init(application):
     init_db()
 
-    await restore_reminders(application)
+    await restore_jobs(application)
 
-    with get_db() as conn:
-        users = conn.execute("""
-            SELECT user_id, chat_id
-            FROM users
-        """).fetchall()
-
-    for user in users:
-        try:
-            schedule_user_daily_jobs(
-                application,
-                user["user_id"],
-                user["chat_id"]
-            )
-        except Exception:
-            logger.exception(
-                "Ошибка восстановления расписания пользователя"
-            )
+    # Проверяем дни рождения каждую минуту.
+    application.job_queue.run_repeating(
+        check_birthdays,
+        interval=60,
+        first=5,
+        name="birthday_checker",
+    )
 
     logger.info("Бот успешно запущен")
 
 
 def main():
+    if not TOKEN:
+        raise RuntimeError(
+            "Не найден токен. Добавь BOT_TOKEN в переменные окружения."
+        )
+
     application = (
         Application.builder()
         .token(TOKEN)
@@ -1619,7 +1947,7 @@ def main():
     application.add_handler(
         MessageHandler(
             filters.TEXT & ~filters.COMMAND,
-            handle_text
+            handle_text,
         )
     )
 
